@@ -1,0 +1,1025 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Spa-Francorchamps 3D Racing</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { overflow: hidden; background: #000; font-family: 'Courier New', monospace; }
+canvas { display: block; }
+#hud {
+  position: fixed; top: 14px; left: 14px;
+  color: #fff; pointer-events: none;
+  text-shadow: 0 0 8px rgba(0,0,0,0.9), 1px 1px 3px #000;
+}
+.hud-label { font-size: 10px; color: #aab; letter-spacing: 1px; text-transform: uppercase; }
+.hud-value { font-size: 22px; font-weight: bold; line-height: 1.1; }
+.hud-block { margin-bottom: 10px; }
+#track-badge {
+  position: fixed; top: 14px; right: 14px;
+  color: rgba(255,255,255,0.85); font-size: 11px; text-align: right;
+  text-shadow: 1px 1px 3px #000; line-height: 1.6;
+}
+#minimap {
+  position: fixed; bottom: 14px; right: 14px;
+  width: 160px; height: 120px;
+  border: 1px solid rgba(255,255,255,0.3);
+  background: rgba(0,0,0,0.5);
+}
+#controls-hint {
+  position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
+  color: rgba(255,255,255,0.55); font-size: 11px; text-align: center;
+  pointer-events: none; white-space: nowrap;
+}
+#msg {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
+  color: #fff; font-size: 28px; font-weight: bold;
+  text-shadow: 0 0 20px rgba(255,200,0,0.8);
+  pointer-events: none; opacity: 0; transition: opacity 0.3s;
+}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="hud-block">
+    <div class="hud-label">Speed</div>
+    <div class="hud-value" id="spd">0 <span style="font-size:13px">km/h</span></div>
+  </div>
+  <div class="hud-block">
+    <div class="hud-label">Gear</div>
+    <div class="hud-value" id="gear">N</div>
+  </div>
+  <div class="hud-block">
+    <div class="hud-label">Lap</div>
+    <div class="hud-value" id="lap">1</div>
+  </div>
+  <div class="hud-block">
+    <div class="hud-label">Lap Time</div>
+    <div class="hud-value" id="lt" style="font-size:16px">0:00.000</div>
+  </div>
+  <div class="hud-block">
+    <div class="hud-label">Best Lap</div>
+    <div class="hud-value" id="bl" style="font-size:16px">--:--.---</div>
+  </div>
+</div>
+<div id="track-badge">
+  Circuit de Spa-Francorchamps<br>
+  <span style="color:#e8c547;font-size:10px">&#9679; RACE MODE</span>
+</div>
+<canvas id="minimap"></canvas>
+<div id="controls-hint">W/↑ Throttle &nbsp;|&nbsp; S/↓ Brake &nbsp;|&nbsp; A/D or ←/→ Steer &nbsp;|&nbsp; R Reset &nbsp;|&nbsp; C Camera &nbsp;|&nbsp; ESC Pause</div>
+<div id="msg"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script>
+// =============================================================
+//  SPA-FRANCORCHAMPS 3D RACING SIMULATOR
+// =============================================================
+
+// --- Renderer ---
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x8ab8d4, 350, 1400);
+
+const camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.1, 2000);
+
+// --- Lighting ---
+scene.add(new THREE.AmbientLight(0xd0e8ff, 0.45));
+
+const sun = new THREE.DirectionalLight(0xfff8e8, 1.3);
+sun.position.set(250, 400, 100);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 1500;
+sun.shadow.camera.left = -600;  sun.shadow.camera.right = 700;
+sun.shadow.camera.top = 600;    sun.shadow.camera.bottom = -400;
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+const fill = new THREE.DirectionalLight(0x6688cc, 0.25);
+fill.position.set(-200, 100, -200);
+scene.add(fill);
+
+// --- Sky ---
+const skyGeo = new THREE.SphereGeometry(1600, 16, 16);
+const skyMat = new THREE.ShaderMaterial({
+  uniforms: {
+    top: { value: new THREE.Color(0x2277dd) },
+    bottom: { value: new THREE.Color(0xbfe0f8) },
+  },
+  vertexShader: `
+    varying vec3 vPos;
+    void main() { vPos = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }
+  `,
+  fragmentShader: `
+    uniform vec3 top; uniform vec3 bottom;
+    varying vec3 vPos;
+    void main() {
+      float t = clamp(vPos.y * 1.5 + 0.3, 0.0, 1.0);
+      gl_FragColor = vec4(mix(bottom, top, t), 1.0);
+    }
+  `,
+  side: THREE.BackSide
+});
+scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+// --- Clouds ---
+(function addClouds() {
+  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.82 });
+  const positions = [
+    [-300, 180, -600], [100, 200, -800], [500, 170, -500],
+    [-100, 190, 200], [400, 185, 400], [-400, 175, 500],
+    [200, 195, 700]
+  ];
+  positions.forEach(([x, y, z]) => {
+    const g = new THREE.Group();
+    for (let i = 0; i < 5; i++) {
+      const r = 15 + Math.random() * 20;
+      const geo = new THREE.SphereGeometry(r, 7, 7);
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set((Math.random()-0.5)*40, (Math.random()-0.5)*10, (Math.random()-0.5)*30);
+      g.add(m);
+    }
+    g.position.set(x, y, z);
+    scene.add(g);
+  });
+})();
+
+// =============================================================
+//  TRACK DEFINITION  — Spa-Francorchamps (1 unit ≈ 10 m)
+//  Clockwise starting at the Start/Finish line
+// =============================================================
+const RAW = [
+  // Start / Finish straight (travelling in −Z direction)
+  [0,0,195],[0,0,158],[0,0,118],[0,0,78],[0,0.3,38],[0,0.4,4],
+  // La Source right hairpin
+  [16,0.5,-15],[36,0.5,-28],[58,0.5,-36],[80,0.5,-30],[96,0.5,-13],
+  [106,0.3,7],[109,0,32],
+  // Descent to Eau Rouge
+  [113,-1,57],[119,-2.6,78],[126,-4.2,95],[133,-5.7,110],[139,-6.8,120],
+  // Eau Rouge valley
+  [144,-7.2,130],
+  // Raidillon climb
+  [149,-5.5,140],[157,-2.4,151],[165,0.8,161],[174,3.6,170],
+  [184,4.8,177],
+  // Top of Raidillon / Kemmel Straight
+  [196,5.2,184],[218,5.2,196],[245,5.1,210],[275,5,225],
+  [310,4.6,241],[347,4.1,256],[382,3.5,268],[410,3,278],
+  // Les Combes entry
+  [435,2.6,288],[458,2.2,299],
+  // Les Combes right turn
+  [475,2,314],[487,2,332],[492,2,352],
+  // Les Combes left turn
+  [486,2,374],[476,2,392],
+  // Through to Malmedy / Rivage
+  [461,1.6,407],[441,1.5,418],[416,1.5,424],[392,1.5,426],
+  // Rivage hairpin
+  [366,1.5,422],[346,1.5,413],[329,1.5,401],[319,1.5,386],
+  [319,1.5,369],[326,1.5,355],[339,1.4,345],
+  // Pouhon double-left
+  [355,1.4,341],[370,1.4,343],[380,1.4,353],[384,1.4,367],
+  [380,1.4,380],[370,1.4,389],[357,1.4,392],
+  // Fagnes / Paul Frère descent
+  [342,1.2,387],[327,1.2,375],[314,1.1,361],
+  [301,1,344],[291,0.9,325],[283,0.7,306],[276,0.5,285],
+  [271,0.2,265],[266,0,245],[261,-0.2,225],[256,-0.4,206],
+  // Blanchimont fast right
+  [249,-0.6,191],[239,-0.9,178],[225,-1.1,167],[207,-1.1,159],
+  [186,-1.1,153],[163,-1.1,151],[139,-1.1,153],
+  // Bus Stop chicane
+  [119,-0.8,159],[101,-0.5,168],[88,-0.2,181],
+  // Bus Stop right
+  [79,0,196],[73,0,214],
+  // Bus Stop left
+  [69,0,232],[61,0,245],[46,0,254],[29,0,259],[11,0,259],
+  [-4,0,253],[-11,0,238],[-7,0,222],[0,0,211],[0,0,198],
+];
+
+const trackPoints = RAW.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+const trackCurve = new THREE.CatmullRomCurve3(trackPoints, true, 'catmullrom', 0.5);
+
+const TRACK_W = 13;   // road half-width = 6.5 units = 65m … looks right at scale
+const TRACK_SEGS = 700;
+
+// =============================================================
+//  ROAD MESH
+// =============================================================
+function buildRoadMesh(curve, width, segs) {
+  const pos = [], uv = [], idx = [];
+  const hw = width / 2;
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    const pt = curve.getPoint(t);
+    const tan = curve.getTangent(t).normalize();
+    const right = new THREE.Vector3().crossVectors(tan, new THREE.Vector3(0,1,0)).normalize();
+    const L = pt.clone().addScaledVector(right, -hw);
+    const R = pt.clone().addScaledVector(right,  hw);
+    pos.push(L.x,L.y,L.z, R.x,R.y,R.z);
+    uv.push(0, t*70, 1, t*70);
+    if (i < segs) {
+      const a=i*2, b=i*2+1, c=i*2+2, d=i*2+3;
+      idx.push(a,b,c, b,d,c);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv,2));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+// Asphalt texture
+function makeAsphaltTex() {
+  const c = document.createElement('canvas'); c.width=512; c.height=512;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle='#282828'; ctx.fillRect(0,0,512,512);
+  // noise
+  for (let i=0;i<12000;i++) {
+    const g = 30+Math.random()*40|0;
+    ctx.fillStyle=`rgb(${g},${g},${g})`;
+    ctx.fillRect(Math.random()*512, Math.random()*512, 1+Math.random()*2, 1);
+  }
+  // dashed centre line
+  ctx.fillStyle='rgba(255,255,255,0.75)';
+  for (let y=0;y<512;y+=40) ctx.fillRect(254,y,4,22);
+  // solid edge lines
+  ctx.fillStyle='rgba(255,255,255,0.9)';
+  ctx.fillRect(6,0,4,512); ctx.fillRect(502,0,4,512);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+
+const asphaltTex = makeAsphaltTex();
+asphaltTex.repeat.set(1,1);
+const roadMat = new THREE.MeshLambertMaterial({ map: asphaltTex, side: THREE.DoubleSide });
+const roadMesh = new THREE.Mesh(buildRoadMesh(trackCurve, TRACK_W, TRACK_SEGS), roadMat);
+roadMesh.receiveShadow = true;
+scene.add(roadMesh);
+
+// Kerbs — alternating red/white
+function buildKerb(curve, roadW, side, segs) {
+  const pos=[], col=[], idx=[];
+  const hw = roadW/2, kw=2, sign = side==='L'?-1:1;
+  for (let i=0;i<=segs;i++) {
+    const t=i/segs;
+    const pt=curve.getPoint(t);
+    const tan=curve.getTangent(t).normalize();
+    const right=new THREE.Vector3().crossVectors(tan,new THREE.Vector3(0,1,0)).normalize();
+    const inner=pt.clone().addScaledVector(right, sign*hw);
+    const outer=pt.clone().addScaledVector(right, sign*(hw+kw));
+    inner.y+=0.03; outer.y+=0.03;
+    pos.push(inner.x,inner.y,inner.z, outer.x,outer.y,outer.z);
+    // 1m-long stripe ≈ 1/trackLen, use t*100 for freq
+    const stripe = Math.floor(t*180)%2;
+    const r=1, g=stripe, b=stripe;
+    col.push(r,g,b, r,g,b);
+    if (i<segs) {
+      const a=i*2,b2=i*2+1,c=i*2+2,d=i*2+3;
+      idx.push(a,b2,c, b2,d,c);
+    }
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('color',new THREE.Float32BufferAttribute(col,3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+const kerbMat = new THREE.MeshLambertMaterial({ vertexColors:true, side:THREE.DoubleSide });
+scene.add(new THREE.Mesh(buildKerb(trackCurve,TRACK_W,'L',TRACK_SEGS),kerbMat));
+scene.add(new THREE.Mesh(buildKerb(trackCurve,TRACK_W,'R',TRACK_SEGS),kerbMat));
+
+// Tarmac run-off areas at key corners (flat grey rectangles)
+function addRunoff(cx,cz,w,d,ry) {
+  const g=new THREE.PlaneGeometry(w,d);
+  const m=new THREE.MeshLambertMaterial({color:0x555555});
+  const mesh=new THREE.Mesh(g,m);
+  mesh.rotation.x=-Math.PI/2; mesh.rotation.z=ry;
+  mesh.position.set(cx, trackCurve.getPoint(closestT(cx,cz)).y+0.01, cz);
+  mesh.receiveShadow=true;
+  scene.add(mesh);
+}
+function closestT(x,z) {
+  let best=0,bd=1e9;
+  for(let i=0;i<200;i++){const t=i/200;const p=trackCurve.getPoint(t);const d=(p.x-x)**2+(p.z-z)**2;if(d<bd){bd=d;best=t;}}
+  return best;
+}
+// La Source
+addRunoff(55,-38, 30, 25, 0.4);
+// Raidillon top
+addRunoff(200,183, 25, 20, -0.3);
+
+// =============================================================
+//  TERRAIN
+// =============================================================
+function makeTerrain() {
+  const W=1600, D=1600, SW=120, SD=120;
+  const geo = new THREE.PlaneGeometry(W,D,SW,SD);
+  geo.rotateX(-Math.PI/2);
+  const pa = geo.attributes.position;
+  for (let i=0;i<pa.count;i++) {
+    const x = pa.getX(i) + 240;
+    const z = pa.getZ(i) + 215;
+    let y =
+      Math.sin(x*0.005)*Math.cos(z*0.004)*18 +
+      Math.sin(x*0.013+1.1)*Math.cos(z*0.011+0.7)*8 +
+      Math.sin(x*0.03)*Math.cos(z*0.025)*4 +
+      Math.sin(x*0.07+2.3)*Math.cos(z*0.055)*2;
+    // Eau Rouge depression
+    const dER = Math.sqrt((x-144)**2+(z-130)**2);
+    if (dER<80) y -= (1-dER/80)*10;
+    // Raidillon height boost
+    const dR = Math.sqrt((x-190)**2+(z-183)**2);
+    if (dR<60) y += (1-dR/60)*7;
+    pa.setY(i, y-3);
+  }
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshLambertMaterial({ color:0x4a7a3a });
+  const m = new THREE.Mesh(geo, mat);
+  m.receiveShadow = true;
+  m.position.set(-240+240, 0, -215+215); // adjust offset
+  return m;
+}
+scene.add(makeTerrain());
+
+// Gravel traps
+function addGravel(cx,cz,r) {
+  const g=new THREE.CircleGeometry(r,16);
+  const m=new THREE.MeshLambertMaterial({color:0xc8b89a});
+  const mesh=new THREE.Mesh(g,m);
+  mesh.rotation.x=-Math.PI/2;
+  mesh.position.set(cx,trackCurve.getPoint(closestT(cx,cz)).y+0.005,cz);
+  scene.add(mesh);
+}
+addGravel(55,-36,18);    // La Source outside
+addGravel(491,350,22);   // Les Combes outside
+addGravel(319,375,15);   // Rivage outside
+
+// =============================================================
+//  BARRIERS  (Armco along track edges)
+// =============================================================
+function buildBarriers(curve, roadW, side, segs, spacing) {
+  const hw = roadW/2 + 2.5;
+  const sign = side==='L'?-1:1;
+  const mat = new THREE.MeshLambertMaterial({ color:0xcccccc });
+  const geo = new THREE.BoxGeometry(0.3, 0.9, spacing*1.05);
+  const dummy = new THREE.InstancedMesh(geo, mat, segs);
+  const m4 = new THREE.Matrix4();
+  for (let i=0;i<segs;i++) {
+    const t=i/segs;
+    const pt=curve.getPoint(t);
+    const tan=curve.getTangent(t).normalize();
+    const right=new THREE.Vector3().crossVectors(tan,new THREE.Vector3(0,1,0)).normalize();
+    const p=pt.clone().addScaledVector(right, sign*hw);
+    p.y+=0.45;
+    const angle=Math.atan2(tan.x,tan.z);
+    m4.makeRotationY(angle);
+    m4.setPosition(p.x,p.y,p.z);
+    dummy.setMatrixAt(i,m4);
+  }
+  dummy.instanceMatrix.needsUpdate=true;
+  dummy.castShadow=true;
+  scene.add(dummy);
+}
+const BARRIER_SEGS=350;
+buildBarriers(trackCurve,TRACK_W,'L',BARRIER_SEGS, trackCurve.getLength()/BARRIER_SEGS);
+buildBarriers(trackCurve,TRACK_W,'R',BARRIER_SEGS, trackCurve.getLength()/BARRIER_SEGS);
+
+// Tyre walls at apex points (coloured stacks)
+function addTyreWall(x,z,w,ry) {
+  const t=trackCurve.getPoint(closestT(x,z));
+  const rows=3, cols=Math.ceil(w/1.2);
+  const colors=[0x111111,0xff2200];
+  for(let r=0;r<rows;r++) for(let c=0;c<cols;c++) {
+    const geo=new THREE.CylinderGeometry(0.55,0.55,0.6,10);
+    const mat=new THREE.MeshLambertMaterial({color:colors[(r+c)%2]});
+    const m=new THREE.Mesh(geo,mat);
+    m.rotation.x=Math.PI/2;
+    const cx=(c-cols/2)*1.1, cy=r*0.62+0.35;
+    m.position.set(
+      x + Math.cos(ry)*cx,
+      t.y+cy,
+      z + Math.sin(ry)*cx
+    );
+    scene.add(m);
+  }
+}
+addTyreWall(58,-38,12,0.4);    // La Source apex
+addTyreWall(144,130,10, 0.8);  // Eau Rouge
+
+// =============================================================
+//  GRANDSTANDS
+// =============================================================
+function makeGrandstand(x,z,w,ry) {
+  const g=new THREE.Group();
+  const pt=trackCurve.getPoint(closestT(x,z));
+  // Structure
+  const sGeo=new THREE.BoxGeometry(w,10,8);
+  const sMat=new THREE.MeshLambertMaterial({color:0xe8e8e8});
+  const s=new THREE.Mesh(sGeo,sMat);
+  s.position.y=5; g.add(s);
+  // Seats
+  const seGeo=new THREE.BoxGeometry(w-2,8,7);
+  const seMat=new THREE.MeshLambertMaterial({color:0x1155bb});
+  const se=new THREE.Mesh(seGeo,seMat);
+  se.position.set(0,5.5,0); g.add(se);
+  // Roof
+  const rGeo=new THREE.BoxGeometry(w+1,0.5,9);
+  const rMat=new THREE.MeshLambertMaterial({color:0xcc2222});
+  const r=new THREE.Mesh(rGeo,rMat);
+  r.position.y=10.3; g.add(r);
+  g.position.set(x,pt.y,z);
+  g.rotation.y=ry;
+  g.castShadow=true;
+  scene.add(g);
+}
+makeGrandstand(-24,130, 55, 0);      // Main straight
+makeGrandstand(-24,80,  40, 0);
+makeGrandstand(-24,32,  30, 0);
+
+// La Source grandstand
+makeGrandstand(62,-55, 35, -0.6);
+
+// Raidillon grandstands (the iconic ones on the hill)
+makeGrandstand(175,162, 30, -0.5);
+makeGrandstand(165,148, 25, -0.5);
+
+// Kemmel
+makeGrandstand(395,278, 40, -1.1);
+
+// =============================================================
+//  START/FINISH GANTRY
+// =============================================================
+(function() {
+  const g=new THREE.Group();
+  const pMat=new THREE.MeshPhongMaterial({color:0x222222});
+  const pGeo=new THREE.BoxGeometry(0.9,10,0.9);
+  [-8,8].forEach(x=>{
+    const p=new THREE.Mesh(pGeo,pMat); p.position.set(x,5,0); g.add(p);
+  });
+  const bGeo=new THREE.BoxGeometry(18.5,0.7,0.9);
+  const b=new THREE.Mesh(bGeo,pMat); b.position.y=10.3; g.add(b);
+  // Checkered banner
+  const bc=document.createElement('canvas'); bc.width=512; bc.height=64;
+  const bctx=bc.getContext('2d');
+  for(let i=0;i<16;i++) for(let j=0;j<2;j++) {
+    bctx.fillStyle=(i+j)%2===0?'#fff':'#000';
+    bctx.fillRect(i*32,j*32,32,32);
+  }
+  bctx.fillStyle='#ffcc00'; bctx.font='bold 20px Arial'; bctx.textAlign='center';
+  bctx.fillText('SPA-FRANCORCHAMPS',256,54);
+  const bTex=new THREE.CanvasTexture(bc);
+  const bannerGeo=new THREE.PlaneGeometry(16,1.8);
+  const bannerMat=new THREE.MeshBasicMaterial({map:bTex,side:THREE.DoubleSide});
+  const banner=new THREE.Mesh(bannerGeo,bannerMat);
+  banner.position.y=9.4; g.add(banner);
+  g.position.set(0,0,195);
+  scene.add(g);
+})();
+
+// Start/finish line marking on road
+(function() {
+  const c=document.createElement('canvas'); c.width=128; c.height=128;
+  const ctx=c.getContext('2d');
+  for(let i=0;i<4;i++) for(let j=0;j<4;j++) {
+    ctx.fillStyle=(i+j)%2===0?'#fff':'#000';
+    ctx.fillRect(i*32,j*32,32,32);
+  }
+  const tex=new THREE.CanvasTexture(c);
+  const g=new THREE.PlaneGeometry(TRACK_W,3.5);
+  const m=new THREE.MeshBasicMaterial({map:tex,side:THREE.DoubleSide});
+  const mesh=new THREE.Mesh(g,m);
+  mesh.rotation.x=-Math.PI/2;
+  mesh.position.set(0,0.04,192);
+  scene.add(mesh);
+})();
+
+// Pit wall (concrete wall on left side of main straight)
+(function() {
+  const geo=new THREE.BoxGeometry(2,1.5,160);
+  const mat=new THREE.MeshLambertMaterial({color:0xddd});
+  const wall=new THREE.Mesh(geo,mat);
+  wall.position.set(-10,0.75,110);
+  wall.castShadow=true;
+  scene.add(wall);
+  // Pit lane (grey strip)
+  const plGeo=new THREE.PlaneGeometry(8,160);
+  const plMat=new THREE.MeshLambertMaterial({color:0x555});
+  const pl=new THREE.Mesh(plGeo,plMat);
+  pl.rotation.x=-Math.PI/2;
+  pl.position.set(-15,0.01,110);
+  scene.add(pl);
+})();
+
+// "EAU ROUGE" sign
+(function() {
+  const c=document.createElement('canvas'); c.width=256; c.height=64;
+  const ctx=c.getContext('2d');
+  ctx.fillStyle='#cc0000'; ctx.fillRect(0,0,256,64);
+  ctx.fillStyle='#fff'; ctx.font='bold 30px Arial'; ctx.textAlign='center';
+  ctx.fillText('EAU ROUGE',128,42);
+  const tex=new THREE.CanvasTexture(c);
+  const g=new THREE.PlaneGeometry(12,3);
+  const mat=new THREE.MeshBasicMaterial({map:tex,side:THREE.DoubleSide});
+  const mesh=new THREE.Mesh(g,mat);
+  mesh.position.set(90,6,93);
+  mesh.rotation.y=1.2;
+  scene.add(mesh);
+})();
+
+// =============================================================
+//  TREES
+// =============================================================
+const TREE_POSITIONS = [
+  // La Source area
+  [-35,-62],[-55,-56],[-48,-84],[-22,-95],[32,-85],[52,-62],[72,-84],
+  // Eau Rouge left bank
+  [78,65],[92,92],[72,112],[62,133],
+  // Raidillon right bank (iconic)
+  [160,72],[172,98],[183,118],[155,90],[145,108],
+  // Kemmel forest left
+  [210,218],[232,232],[268,252],[304,270],
+  [207,212],[228,228],[262,248],[298,266],
+  // Kemmel forest right
+  [340,258],[378,272],[410,284],
+  [342,252],[380,268],[414,278],
+  // Les Combes
+  [462,282],[472,322],[464,373],[494,402],
+  // Rivage
+  [300,402],[312,427],[332,432],[355,437],
+  // Pouhon
+  [382,402],[392,374],[393,425],[305,360],
+  // Blanchimont
+  [132,147],[102,157],[82,174],[72,198],
+  [252,177],[262,192],[272,213],
+  [240,170],[256,186],[268,207],
+  // Bus stop
+  [85,240],[70,260],[50,270],[30,275],
+  // Background
+  [-55,105],[-65,205],[-45,305],[510,205],[530,155],[495,305],
+  [155,455],[205,475],[255,465],[55,325],[65,355],[45,375],
+  [-80,400],[-90,300],[-70,200],
+  [450,100],[470,50],[440,150],
+];
+
+const treeMat = new THREE.MeshLambertMaterial({ color:0x2d5a27 });
+const trunkMat = new THREE.MeshLambertMaterial({ color:0x5c3a1e });
+const coneSizes = [[3.2,4],[2.6,3.5],[2,3]];
+const coneGeos = coneSizes.map(([r,h])=>new THREE.ConeGeometry(r,h,7));
+const trunkGeo = new THREE.CylinderGeometry(0.28,0.42,3,6);
+
+function makeTree(x,z) {
+  const g=new THREE.Group();
+  const trunk=new THREE.Mesh(trunkGeo,trunkMat);
+  trunk.position.y=1.5; g.add(trunk);
+  coneGeos.forEach((geo,i)=>{
+    const m=new THREE.Mesh(geo,treeMat);
+    m.position.y=3+i*2.4; g.add(m);
+  });
+  g.position.set(x,0,z);
+  g.rotation.y=Math.random()*Math.PI*2;
+  const s=0.75+Math.random()*0.7; g.scale.set(s,s,s);
+  return g;
+}
+
+// Sample track for distance check
+const TRACK_SAMPLE = [];
+for(let i=0;i<300;i++) TRACK_SAMPLE.push(trackCurve.getPoint(i/300));
+
+TREE_POSITIONS.forEach(([bx,bz])=>{
+  for(let k=0;k<4;k++) {
+    const x=bx+(Math.random()-0.5)*22;
+    const z=bz+(Math.random()-0.5)*22;
+    const minD=TRACK_SAMPLE.reduce((d,p)=>Math.min(d,(x-p.x)**2+(z-p.z)**2),1e9);
+    if(minD>150) { // >12 units from track centre
+      scene.add(makeTree(x,z));
+    }
+  }
+});
+
+// Sponsor billboards along Kemmel
+function makeBillboard(x,z,ry,text,bg) {
+  const c=document.createElement('canvas'); c.width=256; c.height=96;
+  const ctx=c.getContext('2d');
+  ctx.fillStyle=bg||'#003366'; ctx.fillRect(0,0,256,96);
+  ctx.fillStyle='#fff'; ctx.font='bold 28px Arial'; ctx.textAlign='center';
+  ctx.fillText(text,128,62);
+  const tex=new THREE.CanvasTexture(c);
+  const g=new THREE.Group();
+  const board=new THREE.Mesh(new THREE.PlaneGeometry(12,4.5),new THREE.MeshBasicMaterial({map:tex,side:THREE.DoubleSide}));
+  board.position.y=4; g.add(board);
+  const post=new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.2,4,6),new THREE.MeshLambertMaterial({color:0x555}));
+  post.position.y=2; g.add(post);
+  g.position.set(x,0,z); g.rotation.y=ry;
+  scene.add(g);
+}
+makeBillboard(298,250,-1.1,'FORMULA 1','#cc0000');
+makeBillboard(360,263,-1.1,'SPA 2024','#003366');
+makeBillboard(155,157,-0.5,'RAIDILLON','#003300');
+
+// =============================================================
+//  CAR MODEL
+// =============================================================
+function buildCar() {
+  const car=new THREE.Group();
+  const red=new THREE.MeshPhongMaterial({color:0xdd0000,shininess:120,specular:0x884444});
+  const black=new THREE.MeshPhongMaterial({color:0x111111,shininess:60});
+  const dark=new THREE.MeshPhongMaterial({color:0x330000,shininess:80});
+  const silver=new THREE.MeshPhongMaterial({color:0xaaaaaa,shininess:160});
+  const carbon=new THREE.MeshPhongMaterial({color:0x1a1a1a,shininess:200});
+
+  // Nose / body
+  const bodyGeo=new THREE.BoxGeometry(1.9,0.55,4.0);
+  const body=new THREE.Mesh(bodyGeo,red); body.position.y=0.45;
+  body.castShadow=true; car.add(body);
+
+  // Nose cone (tapered)
+  const noseGeo=new THREE.CylinderGeometry(0.18,0.95,1.2,8);
+  const nose=new THREE.Mesh(noseGeo,red);
+  nose.rotation.x=Math.PI/2; nose.position.set(0,0.38,2.6);
+  car.add(nose);
+
+  // Cockpit
+  const cGeo=new THREE.BoxGeometry(1.3,0.48,2.1);
+  const cock=new THREE.Mesh(cGeo,carbon); cock.position.set(0,0.93,-0.15);
+  car.add(cock);
+
+  // Visor
+  const vGeo=new THREE.BoxGeometry(0.7,0.2,0.8);
+  const vMat=new THREE.MeshPhongMaterial({color:0x111133,shininess:200,transparent:true,opacity:0.8});
+  const vis=new THREE.Mesh(vGeo,vMat); vis.position.set(0,1.12,0.5);
+  car.add(vis);
+
+  // Sidepods
+  [[-1.15,0.38,-0.25],[1.15,0.38,-0.25]].forEach(([sx,sy,sz])=>{
+    const sg=new THREE.BoxGeometry(0.45,0.42,2.6);
+    const s=new THREE.Mesh(sg,red); s.position.set(sx,sy,sz); car.add(s);
+  });
+
+  // Front wing
+  const fwGeo=new THREE.BoxGeometry(2.5,0.07,0.65);
+  const fw=new THREE.Mesh(fwGeo,red); fw.position.set(0,0.15,2.2); car.add(fw);
+  // endplates
+  [[-1.25,1.25]].forEach(x=>{
+    [[x,0.28,2.2]].forEach(([px,py,pz])=>{
+      const epg=new THREE.BoxGeometry(0.07,0.28,0.65);
+      const ep=new THREE.Mesh(epg,dark); ep.position.set(px,py,pz); car.add(ep);
+    });
+  });
+  const ep1=new THREE.Mesh(new THREE.BoxGeometry(0.07,0.28,0.65),dark);
+  ep1.position.set(-1.25,0.28,2.2); car.add(ep1);
+  const ep2=new THREE.Mesh(new THREE.BoxGeometry(0.07,0.28,0.65),dark);
+  ep2.position.set(1.25,0.28,2.2); car.add(ep2);
+
+  // Rear wing
+  const rwGeo=new THREE.BoxGeometry(2.1,0.07,0.38);
+  const rw=new THREE.Mesh(rwGeo,red); rw.position.set(0,1.45,-1.85); car.add(rw);
+  const rw2=new THREE.Mesh(new THREE.BoxGeometry(2.1,0.06,0.32),dark);
+  rw2.position.set(0,1.28,-1.85); car.add(rw2);
+  const rwp=new THREE.Mesh(new THREE.BoxGeometry(0.14,0.85,0.13),carbon);
+  rwp.position.set(0,1.05,-1.85); car.add(rwp);
+  // rear wing endplates
+  [-1.05,1.05].forEach(x=>{
+    const rep=new THREE.Mesh(new THREE.BoxGeometry(0.06,0.4,0.55),carbon);
+    rep.position.set(x,1.28,-1.85); car.add(rep);
+  });
+
+  // Floor
+  const floorGeo=new THREE.BoxGeometry(2.0,0.06,3.6);
+  const floor=new THREE.Mesh(floorGeo,carbon); floor.position.set(0,0.18,0.2); car.add(floor);
+
+  // Wheels
+  function makeWheel() {
+    const wg=new THREE.Group();
+    const tyreGeo=new THREE.CylinderGeometry(0.53,0.53,0.48,16);
+    const tyre=new THREE.Mesh(tyreGeo,black);
+    tyre.rotation.z=Math.PI/2; wg.add(tyre);
+    const rimGeo=new THREE.CylinderGeometry(0.28,0.28,0.5,8);
+    const rim=new THREE.Mesh(rimGeo,silver);
+    rim.rotation.z=Math.PI/2; wg.add(rim);
+    // spokes
+    for(let i=0;i<5;i++) {
+      const sg=new THREE.BoxGeometry(0.52,0.05,0.04);
+      const s=new THREE.Mesh(sg,silver);
+      s.rotation.z=Math.PI/2;
+      s.rotation.x=i*Math.PI*2/5; wg.add(s);
+    }
+    return wg;
+  }
+  const wFL=makeWheel(); wFL.position.set(-1.12,0.32,1.35); car.add(wFL);
+  const wFR=makeWheel(); wFR.position.set( 1.12,0.32,1.35); car.add(wFR);
+  const wRL=makeWheel(); wRL.position.set(-1.15,0.32,-1.38); car.add(wRL);
+  const wRR=makeWheel(); wRR.position.set( 1.15,0.32,-1.38); car.add(wRR);
+  car.userData.wheels = [wFL,wFR,wRL,wRR];
+  car.userData.steerWheels = [wFL,wFR];
+
+  // Exhaust glow
+  const exLight=new THREE.PointLight(0xff6600,0,4);
+  exLight.position.set(0,0.38,-2.1);
+  car.add(exLight);
+  car.userData.exLight=exLight;
+
+  car.castShadow=true;
+  return car;
+}
+
+const carMesh=buildCar();
+scene.add(carMesh);
+
+// =============================================================
+//  CAR PHYSICS STATE
+// =============================================================
+const CAR = {
+  maxSpeed: 11.5,   // units/sec (top speed ~340 km/h displayed)
+  accel: 3.2,       // units/sec²
+  brake: 9.0,
+  drag: 0.018,      // quadratic drag
+  maxTurnRate: 2.8, // rad/s at low speed
+  steerSmooth: 6,   // how fast steering input settles
+};
+
+const state = {
+  pos: new THREE.Vector3(),
+  heading: 0,     // rad (Y rotation, car faces -sin,-cos)
+  speed: 0,       // units/sec
+  steer: 0,       // -1..1 smooth
+  trackT: 0,
+  lapCount: 1,
+  lapTime: 0,
+  bestLap: Infinity,
+  lastT: 0,
+};
+
+// Place car on start/finish
+const sp0 = trackCurve.getPoint(0);
+const st0 = trackCurve.getTangent(0).normalize();
+state.pos.copy(sp0); state.pos.y += 0.55;
+state.heading = Math.atan2(-st0.x, -st0.z);
+carMesh.position.copy(state.pos);
+
+// =============================================================
+//  INPUT
+// =============================================================
+const keys = {};
+window.addEventListener('keydown', e=>{ keys[e.code]=true; e.preventDefault(); });
+window.addEventListener('keyup',   e=>{ keys[e.code]=false; });
+
+let camMode=0, paused=false;
+window.addEventListener('keydown', e=>{
+  if(e.code==='KeyC') camMode=(camMode+1)%3;
+  if(e.code==='KeyR') resetCar();
+  if(e.code==='Escape') { paused=!paused; showMsg(paused?'PAUSED':''); }
+});
+
+function resetCar() {
+  const pt=trackCurve.getPoint(state.trackT);
+  const tan=trackCurve.getTangent(state.trackT).normalize();
+  state.pos.copy(pt); state.pos.y+=0.55;
+  state.heading=Math.atan2(-tan.x,-tan.z);
+  state.speed=0; state.steer=0;
+}
+
+function showMsg(txt,dur=0) {
+  const el=document.getElementById('msg');
+  el.textContent=txt; el.style.opacity=1;
+  if(dur>0) setTimeout(()=>el.style.opacity=0,dur);
+}
+
+// =============================================================
+//  CLOSEST TRACK T
+// =============================================================
+function findTrackT(pos) {
+  const range=0.06;
+  let best=state.trackT, bd=1e9;
+  for(let i=0;i<=60;i++) {
+    const t=((state.trackT - range + 2*range*i/60)+1)%1;
+    const p=trackCurve.getPoint(t);
+    const d=(pos.x-p.x)**2+(pos.z-p.z)**2;
+    if(d<bd){bd=d;best=t;}
+  }
+  return best;
+}
+
+// Gear display
+const gearBreaks=[0,1.5,3,4.8,6.5,8.5,10.5];
+function getGear(v){ for(let g=6;g>=1;g--) if(v>=gearBreaks[g-1]) return g; return 1; }
+function fmtTime(ms){
+  if(!isFinite(ms)) return '--:--.---';
+  const m=Math.floor(ms/60000);
+  const s=Math.floor((ms%60000)/1000);
+  const ms2=Math.floor(ms%1000);
+  return `${m}:${s.toString().padStart(2,'0')}.${ms2.toString().padStart(3,'0')}`;
+}
+
+// =============================================================
+//  MINIMAP
+// =============================================================
+const mm=document.getElementById('minimap');
+const mmCtx=mm.getContext('2d');
+// Pre-draw track shape
+const mmW=160,mmH=120;
+mm.width=mmW; mm.height=mmH;
+const mmPts=[];
+for(let i=0;i<300;i++) mmPts.push(trackCurve.getPoint(i/300));
+const mmXs=mmPts.map(p=>p.x), mmZs=mmPts.map(p=>p.z);
+const mmMinX=Math.min(...mmXs), mmMaxX=Math.max(...mmXs);
+const mmMinZ=Math.min(...mmZs), mmMaxZ=Math.max(...mmZs);
+const mmSx=(mmW-10)/(mmMaxX-mmMinX), mmSz=(mmH-10)/(mmMaxZ-mmMinZ);
+const mmS=Math.min(mmSx,mmSz);
+const mmOX=(mmW-(mmMaxX-mmMinX)*mmS)/2;
+const mmOZ=(mmH-(mmMaxZ-mmMinZ)*mmS)/2;
+function mmX(x){ return mmOX+(x-mmMinX)*mmS; }
+function mmZ(z){ return mmOZ+(z-mmMinZ)*mmS; }
+
+function drawMinimap() {
+  mmCtx.clearRect(0,0,mmW,mmH);
+  mmCtx.fillStyle='rgba(0,0,0,0.55)'; mmCtx.fillRect(0,0,mmW,mmH);
+  // track
+  mmCtx.beginPath();
+  mmPts.forEach((p,i)=>{ i===0?mmCtx.moveTo(mmX(p.x),mmZ(p.z)):mmCtx.lineTo(mmX(p.x),mmZ(p.z)); });
+  mmCtx.closePath();
+  mmCtx.strokeStyle='#888'; mmCtx.lineWidth=3; mmCtx.stroke();
+  // car
+  const cx=mmX(state.pos.x), cz=mmZ(state.pos.z);
+  mmCtx.beginPath(); mmCtx.arc(cx,cz,4,0,Math.PI*2);
+  mmCtx.fillStyle='#ff3333'; mmCtx.fill();
+  // start line
+  const sl=mmPts[0];
+  mmCtx.beginPath(); mmCtx.arc(mmX(sl.x),mmZ(sl.z),3,0,Math.PI*2);
+  mmCtx.fillStyle='#fff'; mmCtx.fill();
+}
+
+// =============================================================
+//  CAMERA SMOOTH
+// =============================================================
+const camPos = new THREE.Vector3();
+const camTgt = new THREE.Vector3();
+{
+  const st = trackCurve.getPoint(0);
+  camPos.set(st.x, st.y+8, st.z+20);
+  camTgt.copy(st);
+}
+
+// =============================================================
+//  GAME LOOP
+// =============================================================
+let prevT=performance.now();
+
+function update(dt) {
+  if(paused) return;
+
+  const thr = (keys['KeyW']||keys['ArrowUp'])   ? 1 : 0;
+  const brk = (keys['KeyS']||keys['ArrowDown']) ? 1 : 0;
+  const lft = (keys['KeyA']||keys['ArrowLeft']) ? 1 : 0;
+  const rgt = (keys['KeyD']||keys['ArrowRight'])? 1 : 0;
+
+  // Smooth steering input
+  const steerTarget = lft - rgt;
+  state.steer += (steerTarget - state.steer) * Math.min(1, dt * CAR.steerSmooth);
+
+  // Speed-sensitive turn rate
+  const vn = state.speed / CAR.maxSpeed;
+  const turnRate = state.steer * CAR.maxTurnRate * (1 - vn*0.55);
+  if(state.speed > 0.1) {
+    state.heading += turnRate * dt;
+  }
+
+  // Throttle / brake
+  if(thr) state.speed += CAR.accel * dt * (1 - vn*0.35); // taper at high speed
+  if(brk) state.speed -= CAR.brake * dt;
+
+  // Drag
+  state.speed -= state.speed * Math.abs(state.speed) * CAR.drag * dt;
+  state.speed = Math.max(0, Math.min(state.speed, CAR.maxSpeed));
+
+  // Move
+  const dx = -Math.sin(state.heading);
+  const dz = -Math.cos(state.heading);
+  state.pos.x += dx * state.speed * dt;
+  state.pos.z += dz * state.speed * dt;
+
+  // Track T
+  const newT = findTrackT(state.pos);
+
+  // Lap detection
+  const prevLapT = state.trackT;
+  if(prevLapT > 0.92 && newT < 0.08) {
+    if(state.lapTime > 15000) {
+      if(state.lapTime < state.bestLap) {
+        state.bestLap = state.lapTime;
+        showMsg('NEW BEST LAP! '+fmtTime(state.bestLap), 3000);
+      }
+      state.lapCount++;
+    }
+    state.lapTime = 0;
+  }
+  state.trackT = newT;
+
+  // Height follow
+  const tPt = trackCurve.getPoint(newT);
+  const wantY = tPt.y + 0.55;
+  state.pos.y += (wantY - state.pos.y) * Math.min(1, dt * 12);
+
+  // Soft pull back to track if very off-road
+  const offX = state.pos.x - tPt.x, offZ = state.pos.z - tPt.z;
+  const offD = Math.sqrt(offX*offX + offZ*offZ);
+  if(offD > TRACK_W * 1.8) {
+    const pull = (offD - TRACK_W*1.8) / offD * 0.04 * dt * 60;
+    state.pos.x -= offX * pull;
+    state.pos.z -= offZ * pull;
+  }
+
+  // Lap time
+  state.lapTime += dt * 1000;
+
+  // Pitch from gradient
+  const ta = trackCurve.getPoint((newT+0.005)%1);
+  const tb = trackCurve.getPoint((newT-0.005+1)%1);
+  const grad = (ta.y-tb.y) / Math.sqrt((ta.x-tb.x)**2+(ta.z-tb.z)**2+0.001);
+
+  // Update mesh
+  carMesh.position.copy(state.pos);
+  carMesh.rotation.y = state.heading;
+  carMesh.rotation.x = -grad * 1.4;
+
+  // Wheel spin
+  const spin = state.speed * dt * 3.5;
+  carMesh.userData.wheels.forEach(w=>{
+    w.children[0].rotation.x += spin;
+  });
+  // Steer front wheels
+  carMesh.userData.steerWheels.forEach(w=>{
+    w.rotation.y = state.steer * 0.38;
+  });
+
+  // Exhaust
+  if(carMesh.userData.exLight) {
+    carMesh.userData.exLight.intensity = thr ? (0.4 + Math.random()*0.6) : 0;
+  }
+
+  // HUD
+  const kmh = Math.round(state.speed * 29.6);
+  document.getElementById('spd').innerHTML = kmh+' <span style="font-size:13px">km/h</span>';
+  document.getElementById('gear').textContent = state.speed<0.5?'N':getGear(state.speed);
+  document.getElementById('lap').textContent = state.lapCount;
+  document.getElementById('lt').textContent = fmtTime(state.lapTime);
+  document.getElementById('bl').textContent = fmtTime(state.bestLap);
+}
+
+function updateCamera(dt) {
+  const cDir = new THREE.Vector3(-Math.sin(state.heading),0,-Math.cos(state.heading));
+  if(camMode===0) {
+    // Chase cam
+    const off = cDir.clone().multiplyScalar(-16);
+    off.y = 5.5;
+    const tgt = state.pos.clone().add(off);
+    camPos.lerp(tgt, Math.min(1,dt*5.5));
+    camTgt.lerp(state.pos.clone().addScaledVector(cDir,8), Math.min(1,dt*9));
+  } else if(camMode===1) {
+    // Cockpit
+    const off = cDir.clone().multiplyScalar(2);
+    off.y=1.05;
+    camPos.copy(state.pos.clone().add(off));
+    camTgt.copy(state.pos.clone().addScaledVector(cDir,25));
+  } else {
+    // TV helicopter
+    camPos.lerp(new THREE.Vector3(state.pos.x-60,state.pos.y+90,state.pos.z+60), Math.min(1,dt*2));
+    camTgt.lerp(state.pos.clone(), Math.min(1,dt*3));
+  }
+  camera.position.copy(camPos);
+  camera.lookAt(camTgt);
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const now=performance.now();
+  const dt=Math.min((now-prevT)/1000, 0.05);
+  prevT=now;
+  update(dt);
+  updateCamera(dt);
+  drawMinimap();
+  renderer.render(scene,camera);
+}
+
+window.addEventListener('resize',()=>{
+  camera.aspect=window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth,window.innerHeight);
+});
+
+showMsg('SPA-FRANCORCHAMPS',2500);
+animate();
+</script>
+</body>
+</html>
